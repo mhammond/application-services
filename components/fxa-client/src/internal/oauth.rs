@@ -225,7 +225,8 @@ impl FirefoxAccount {
             )));
         }
         url.set_fragment(pairing_url.fragment());
-        self.oauth_flow(url, scopes)
+        let key_agreement_alg = pairing_key_agreement_alg(&pairing_url);
+        self.oauth_flow(url, scopes, key_agreement_alg)
     }
 
     /// Initiate an OAuth login flow and return a URL that should be navigated to.
@@ -288,7 +289,7 @@ impl FirefoxAccount {
         }
 
         debug!("oauth flow final set of requested scopes now {scopes:?}");
-        self.oauth_flow(url, scopes)
+        self.oauth_flow(url, scopes, &agreement::ECDH_P256)
     }
 
     /// Fetch an OAuth code for a particular client using a session token from the account state.
@@ -371,13 +372,18 @@ impl FirefoxAccount {
         Ok(resp.code)
     }
 
-    fn oauth_flow(&mut self, mut url: Url, scopes: &[&str]) -> Result<String> {
+    fn oauth_flow(
+        &mut self,
+        mut url: Url,
+        scopes: &[&str],
+        key_agreement_alg: &'static agreement::Algorithm,
+    ) -> Result<String> {
         self.clear_access_token_cache();
         let state = util::random_base64_url_string(16)?;
         let code_verifier = util::random_base64_url_string(43)?;
         let code_challenge = digest::digest(&digest::SHA256, code_verifier.as_bytes())?;
         let code_challenge = URL_SAFE_NO_PAD.encode(code_challenge);
-        let scoped_keys_flow = ScopedKeysFlow::with_random_key(&agreement::ECDH_P256)?;
+        let scoped_keys_flow = ScopedKeysFlow::with_random_key(key_agreement_alg)?;
         let jwk = scoped_keys_flow.get_public_key_jwk()?;
         let jwk_json = serde_json::to_string(&jwk)?;
         let keys_jwk = URL_SAFE_NO_PAD.encode(jwk_json);
@@ -736,6 +742,21 @@ impl FirefoxAccount {
     }
 }
 
+/// Picks the curve for the pairing supplicant's `keys_jwk`. The authority lists
+/// the curves it can encrypt to in the `keys_crvs` fragment parameter of the
+/// pairing URL; authorities that don't send it only support P-256.
+fn pairing_key_agreement_alg(pairing_url: &Url) -> &'static agreement::Algorithm {
+    let supports_p384 = pairing_url.fragment().is_some_and(|fragment| {
+        url::form_urlencoded::parse(fragment.as_bytes())
+            .any(|(k, v)| k == "keys_crvs" && v.split(',').any(|crv| crv == "P-384"))
+    });
+    if supports_p384 {
+        &agreement::ECDH_P384
+    } else {
+        &agreement::ECDH_P256
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{http_client::*, Config};
@@ -915,6 +936,45 @@ mod tests {
         assert_eq!(params["access_type"], "offline");
         assert_eq!(params["keys_jwk"].len(), 168);
         assert_eq!(params["redirect_uri"], "https://foo.bar");
+    }
+
+    #[test]
+    fn test_pairing_flow_keys_jwk_curve() {
+        nss_as::ensure_initialized();
+        const PAIRING_URL: &str = "https://accounts.firefox.com/pair#channel_id=658db7fe98b249a5897b884f98fb31b7&channel_key=1hIDzTj5oY2HDeSg_jA2DhcOcAn5Uqq0cAYlZRNUIo4";
+        for (keys_crvs, expected_crv) in [
+            (None, "P-256"),
+            (Some("P-256"), "P-256"),
+            (Some("P-256,P-384"), "P-384"),
+            (Some("P-384"), "P-384"),
+            (Some("P-256,P-521"), "P-256"),
+        ] {
+            let pairing_url = match keys_crvs {
+                Some(crvs) => format!("{PAIRING_URL}&keys_crvs={crvs}"),
+                None => PAIRING_URL.to_owned(),
+            };
+            let config = Config::new(
+                "https://accounts.firefox.com",
+                "12345678",
+                "https://foo.bar",
+            );
+            let mut fxa = FirefoxAccount::with_config(config);
+            let url = fxa
+                .begin_pairing_flow(
+                    &pairing_url,
+                    "",
+                    &["https://identity.mozilla.com/apps/oldsync"],
+                    "test_pairing_flow_keys_jwk_curve",
+                )
+                .unwrap();
+            let url = Url::parse(&url).unwrap();
+            assert_eq!(url.fragment(), Url::parse(&pairing_url).unwrap().fragment());
+            let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            let jwk: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&params["keys_jwk"]).unwrap())
+                    .unwrap();
+            assert_eq!(jwk["crv"], expected_crv, "keys_crvs={keys_crvs:?}");
+        }
     }
 
     #[test]
